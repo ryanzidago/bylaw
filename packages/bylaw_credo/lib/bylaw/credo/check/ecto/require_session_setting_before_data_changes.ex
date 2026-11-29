@@ -34,16 +34,22 @@ defmodule Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChanges do
     names a configured schema;
 
   when no earlier `execute` in the same function, or earlier text in the same
-  SQL, matches `:required_statement`.
+  SQL, matches `:required_statement`, and no earlier call in the same function
+  is one of `:equivalent_calls` (for example a library function that switches
+  the trigger off or sets its mode).
 
   Known limitations: it reads only schema-qualified table names in SQL, does
   not follow helper functions or dynamic SQL, ignores dollar-quoted function
-  bodies, and treats `execute(up, down)` arguments in source order.
+  bodies, and treats `execute(up, down)` arguments in source order. An
+  equivalent call counts for every table, whatever its arguments.
 
   ## Options
 
-  Pass `:schemas` (every table in them) and/or `:tables` (`"schema.table"`),
-  plus the `:required_statement` regex. With neither `:schemas` nor `:tables`
+  Pass `:schemas` (every table in them) and/or `:tables` (`"schema.table"`,
+  or `{"schema.table", version}` for a table whose trigger was added by the
+  migration with that version, so earlier migrations are not reported),
+  plus the `:required_statement` regex and any `:equivalent_calls`
+  (`{Module, :function}`). With neither `:schemas` nor `:tables`
   the check reports nothing.
 
   ## Usage
@@ -52,7 +58,8 @@ defmodule Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChanges do
   {Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChanges,
    [
      tables: ["foodservice.location_profiles"],
-     required_statement: ~r/SET\\s+LOCAL\\s+hydronite\\.override_mode\\s*=\\s*'ignore'/i
+     required_statement: ~r/SET\\s+LOCAL\\s+hydronite\\.override_mode\\s*=\\s*'ignore'/i,
+     equivalent_calls: [{Hydronite.Migrations, :drop_trigger}]
    ]}
   ```
   """
@@ -65,6 +72,7 @@ defmodule Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChanges do
       schemas: [],
       tables: [],
       required_statement: ~r/\A\s*SET\s+LOCAL\b/i,
+      equivalent_calls: [],
       ignore_migrations_before: nil,
       excluded_paths: []
     ],
@@ -72,8 +80,10 @@ defmodule Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChanges do
       check: @moduledoc,
       params: [
         schemas: "Schemas whose tables need the setting before their rows change.",
-        tables: "`\"schema.table\"` names that need the setting before their rows change.",
+        tables:
+          "`\"schema.table\"` names, or `{name, version}` from a migration version on, that need the setting before their rows change.",
         required_statement: "Regex the earlier `execute` SQL must match.",
+        equivalent_calls: "`{Module, :function}` calls that count as the setting.",
         ignore_migrations_before:
           "Skip migrations whose file name starts with a smaller integer version.",
         excluded_paths: "Path substrings or regexes of files to skip."
@@ -94,6 +104,7 @@ defmodule Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChanges do
       params
       |> Params.get(__MODULE__)
       |> Map.new()
+      |> Map.put(:version, migration_version(source_file.filename))
 
     ast = Credo.SourceFile.ast(source_file)
 
@@ -119,11 +130,18 @@ defmodule Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChanges do
   defp before_cut_off?(_filename, nil), do: false
 
   defp before_cut_off?(filename, cut_off) do
+    case migration_version(filename) do
+      nil -> false
+      version -> version < cut_off
+    end
+  end
+
+  defp migration_version(filename) do
     basename = Path.basename(filename)
 
     case Integer.parse(basename) do
-      {version, _rest} -> version < cut_off
-      :error -> false
+      {version, _rest} -> version
+      :error -> nil
     end
   end
 
@@ -205,6 +223,16 @@ defmodule Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChanges do
     else
       _other -> {set?, []}
     end
+  end
+
+  defp node_findings(
+         {{:., _dot, [{:__aliases__, _alias_meta, aliases}, function]}, _meta, _args},
+         set?,
+         _attributes,
+         params
+       ) do
+    module = Module.concat(aliases)
+    {set? or {module, function} in params.equivalent_calls, []}
   end
 
   defp node_findings(_node, set?, _attributes, _params), do: {set?, []}
@@ -295,9 +323,17 @@ defmodule Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChanges do
     schema = String.downcase(schema)
     table = String.downcase(table)
 
+    name = "#{schema}.#{table}"
+
     schema in Enum.map(params.schemas, &to_string/1) or
-      "#{schema}.#{table}" in Enum.map(params.tables, &to_string/1)
+      Enum.any?(params.tables, &table_matches?(&1, name, params.version))
   end
+
+  defp table_matches?({configured, from_version}, name, version) do
+    to_string(configured) == name and (version == nil or version >= from_version)
+  end
+
+  defp table_matches?(configured, name, _version), do: to_string(configured) == name
 
   defp issue(issue_meta, {meta, trigger}, params) do
     format_issue(issue_meta,

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `Ecto.RequireSessionSettingBeforeDataChanges` accepts `:equivalent_calls`
+  (`{Module, :function}` calls that count as the setting) and
+  `{"schema.table", version}` table entries that only apply from that
+  migration version on.
+
 - Add `Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChanges`. It
   reports a migration `up`, `down` or `change` that runs `UPDATE`,
   `INSERT INTO` or `DELETE FROM` on a configured schema or table (literal
