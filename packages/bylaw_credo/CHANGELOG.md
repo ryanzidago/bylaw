@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Add `Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChanges`. It
+  reports a migration `up`, `down` or `change` that runs `UPDATE`,
+  `INSERT INTO` or `DELETE FROM` on a configured schema or table (literal
+  `execute` SQL, or `repo().update_all/insert_all/delete_all` with a literal
+  table and `prefix:`) before an `execute` matching `:required_statement`,
+  for tables whose triggers need a session setting to accept row changes.
+
 - Add `Ecto.UUIDFieldTypes` for explicit UUID field types, and extend
   `StructTypes.validate/3` with opt-in compiled UUID field, primary-key and
   generation-version guards. Reuse `TypeBeforeSchema` for declaration order.
