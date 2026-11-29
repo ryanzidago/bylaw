@@ -150,5 +150,40 @@ defmodule Bylaw.Credo.Check.Ecto.RequireSessionSettingBeforeDataChangesTest do
     |> refute_issues()
   end
 
+  test "accepts an earlier equivalent call and skips tables before their version" do
+    params = [
+      tables: [{"shop.orders", 20_260_801_000_000}, "shop.locations"],
+      required_statement: ~r/SET LOCAL audit\.override_mode/,
+      equivalent_calls: [{Audit.Migrations, :drop_trigger}]
+    ]
+
+    source = """
+    defmodule Example.Repo.Migrations.Backfill do
+      use Ecto.Migration
+
+      def up do
+        execute "UPDATE shop.orders SET status = 'paid'"
+        Audit.Migrations.drop_trigger("locations", table_prefix: "shop")
+        execute "UPDATE shop.locations SET name = 'x'"
+      end
+
+      def down do
+        Other.drop_trigger("locations")
+        execute "UPDATE shop.locations SET name = 'y'"
+      end
+    end
+    """
+
+    source
+    |> to_source_file("priv/repo/migrations/20260701000000_backfill.exs")
+    |> run_check(RequireSessionSettingBeforeDataChanges, params)
+    |> assert_issue(%{line_no: 12, trigger: "UPDATE shop.locations"})
+
+    source
+    |> to_source_file("priv/repo/migrations/20260801000000_backfill.exs")
+    |> run_check(RequireSessionSettingBeforeDataChanges, params)
+    |> assert_issues(2)
+  end
+
   defp migration_filename, do: "priv/repo/migrations/20260801120000_backfill.exs"
 end
