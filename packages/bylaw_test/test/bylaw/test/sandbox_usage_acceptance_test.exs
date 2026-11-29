@@ -3,11 +3,12 @@ defmodule Bylaw.Test.SandboxUsageAcceptanceTest do
 
   alias Bylaw.Test.SandboxUsage
   alias Bylaw.Test.SandboxUsage.Formatter
+  alias Bylaw.Test.SandboxUsage.Violation
 
   @package_path Path.expand("../../..", __DIR__)
   @event [:bylaw_test, :repo, :query]
 
-  test "passing watched test with zero queries produces a violation and fails check!" do
+  test "passing watched test with zero queries produces a violation and fails check" do
     {server, formatter} = start_isolated_tracker()
 
     module = UnusedSandboxModule
@@ -33,15 +34,100 @@ defmodule Bylaw.Test.SandboxUsageAcceptanceTest do
     assert violation.file == file
     assert violation.line == line
 
-    error =
-      assert_raise ExUnit.AssertionError, fn ->
-        SandboxUsage.check!(%{total: 1, failures: 0}, server: server)
-      end
+    assert {:error, output} = SandboxUsage.check(server: server)
+    assert output =~ "1 test checked out a database sandbox without running any SQL queries:"
+    assert output =~ "#{file}:#{line}"
+    assert output =~ inspect(module)
+    assert output =~ inspect(test_name)
+    assert output =~ "ExUnit.Case"
+  end
 
-    assert error.message =~ "#{file}:#{line}"
-    assert error.message =~ inspect(module)
-    assert error.message =~ inspect(test_name)
-    assert error.message =~ "ExUnit.Case"
+  test "format_violations/1 pluralises count and uses paths relative to cwd" do
+    cwd = File.cwd!()
+
+    violations = [
+      %Violation{
+        module: FirstCase,
+        test: :"test first",
+        file: Path.join(cwd, "test/first_test.exs"),
+        line: 10
+      },
+      %Violation{
+        module: SecondCase,
+        test: :"test second",
+        file: Path.join(cwd, "test/second_test.exs"),
+        line: 20
+      }
+    ]
+
+    formatted = SandboxUsage.format_violations(violations)
+
+    assert formatted =~ "2 tests checked out a database sandbox without running any SQL queries:"
+    assert formatted =~ "  - test/first_test.exs:10 — FirstCase :\"test first\""
+    assert formatted =~ "  - test/second_test.exs:20 — SecondCase :\"test second\""
+    refute formatted =~ cwd
+  end
+
+  test "custom :format on start_link/1 and check/1 controls failure output" do
+    {server, formatter} =
+      start_isolated_tracker(
+        format: fn violations ->
+          "AGENT_FIX: " <> Enum.map_join(violations, ", ", &"#{&1.file}:#{&1.line}")
+        end
+      )
+
+    SandboxUsage.watch(
+      %{module: CustomFormatCase, test: :"test zero", file: "test/custom_test.exs", line: 9},
+      server: server
+    )
+
+    GenServer.cast(
+      formatter,
+      {:test_finished, %ExUnit.Test{case: CustomFormatCase, name: :"test zero", state: nil}}
+    )
+
+    _ = :sys.get_state(formatter)
+
+    assert {:error, start_output} = SandboxUsage.check(server: server)
+    assert start_output =~ "AGENT_FIX: test/custom_test.exs:9"
+    refute start_output =~ "ExUnit.Case"
+
+    assert {:error, override_output} =
+             SandboxUsage.check(
+               server: server,
+               format: fn [v] -> "OVERRIDE #{inspect(v.module)}:#{v.line}" end
+             )
+
+    assert override_output =~ "OVERRIDE CustomFormatCase:9"
+    refute override_output =~ "AGENT_FIX"
+  end
+
+  test "invalid :format option or non-binary formatter return raises ArgumentError" do
+    assert_raise ArgumentError, ~r/expected :format to be a 1-arity function/, fn ->
+      SandboxUsage.start_link(events: [@event], format: :not_a_fun)
+    end
+
+    {server, formatter} = start_isolated_tracker()
+
+    SandboxUsage.watch(
+      %{module: BadFormatCase, test: :"test zero", file: "test/bad_test.exs", line: 3},
+      server: server
+    )
+
+    GenServer.cast(
+      formatter,
+      {:test_finished, %ExUnit.Test{case: BadFormatCase, name: :"test zero", state: nil}}
+    )
+
+    _ = :sys.get_state(formatter)
+
+    assert_raise ArgumentError, ~r/expected :format to be a 1-arity function/, fn ->
+      SandboxUsage.check(server: server, format: fn _, _ -> "bad" end)
+    end
+
+    assert_raise ArgumentError, ~r/expected :format to return a binary string/, fn ->
+      SandboxUsage.check(server: server, format: fn _ -> :not_text end)
+    end
   end
 
   test "direct query or Task.async child query satisfies the check" do
@@ -253,9 +339,39 @@ defmodule Bylaw.Test.SandboxUsageAcceptanceTest do
     {output, status} =
       System.cmd("mix", ["test"], cd: project, env: [{"MIX_ENV", "test"}], stderr_to_stdout: true)
 
-    assert status != 0
-    assert output =~ "Consumer.SampleTest"
+    assert status == 1
+    assert Enum.count(Regex.scan(~r/checked out a database sandbox/, output)) == 1
+    assert output =~ "1 test checked out a database sandbox without running any SQL queries:"
+    assert output =~ "  - test/sample_test.exs:4 — Consumer.SampleTest"
     assert output =~ "ExUnit.Case"
+    refute output =~ project
+    refute output =~ "Task #PID"
+    refute output =~ "GenServer Bylaw.Test.SandboxUsage terminating"
+    refute output =~ "ExUnit.AssertionError"
+    refute output =~ "** (EXIT"
+
+    File.write!(Path.join(project, "test/test_helper.exs"), """
+    {:ok, _} =
+      Bylaw.Test.SandboxUsage.start_link(
+        events: [[:consumer, :repo, :query]],
+        ignore: [~r/\\bset_config\\('application_name'/i],
+        format: fn violations ->
+          "CUSTOM_AGENT_ACTION count=\#{Enum.count(violations)} first=\#{Path.relative_to_cwd(hd(violations).file)}"
+        end
+      )
+
+    ExUnit.start(formatters: [ExUnit.CLIFormatter, Bylaw.Test.SandboxUsage.Formatter])
+    ExUnit.after_suite(&Bylaw.Test.SandboxUsage.check!/1)
+    """)
+
+    {custom_output, custom_status} =
+      System.cmd("mix", ["test"], cd: project, env: [{"MIX_ENV", "test"}], stderr_to_stdout: true)
+
+    assert custom_status == 1
+    assert Enum.count(Regex.scan(~r/CUSTOM_AGENT_ACTION/, custom_output)) == 1
+    assert custom_output =~ "CUSTOM_AGENT_ACTION count=1 first=test/sample_test.exs"
+    refute custom_output =~ "GenServer Bylaw.Test.SandboxUsage terminating"
+    refute custom_output =~ "** (EXIT"
 
     File.write!(test_file, """
     defmodule Consumer.SampleTest do

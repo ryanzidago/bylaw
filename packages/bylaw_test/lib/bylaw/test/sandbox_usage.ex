@@ -18,27 +18,48 @@ defmodule Bylaw.Test.SandboxUsage do
   @typedoc "Matcher for SQL queries ignored when deciding whether a test used the database."
   @type ignore_matcher :: Regex.t() | (String.t() -> boolean())
 
+  @typedoc "Formatter turning sorted violations into the failure output printed by `check!/2`."
+  @type violations_formatter :: (list(Violation.t()) -> String.t())
+
   @typedoc "Options passed to `start_link/1`."
   @type start_option ::
           {:events, list(list(atom()))}
           | {:ignore, list(ignore_matcher())}
+          | {:format, violations_formatter()}
           | {:name, GenServer.name()}
 
   @typedoc "Options passed to `watch/2`."
   @type watch_option :: {:server, GenServer.server()} | {:shared, boolean()}
 
-  @typedoc "Options passed to `violations/1` and `check!/2`."
-  @type check_option :: {:server, GenServer.server()}
+  @typedoc "Options passed to `violations/1`."
+  @type violations_option :: {:server, GenServer.server()}
+
+  @typedoc "Options passed to `check!/2`."
+  @type check_option ::
+          {:server, GenServer.server()}
+          | {:format, violations_formatter()}
 
   @doc "Starts the sandbox-usage tracker and attaches telemetry handlers to `events`."
   @spec start_link(opts :: list(start_option())) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
-    opts = Keyword.validate!(opts, [:events, ignore: [], name: __MODULE__])
+    opts =
+      Keyword.validate!(opts, [
+        :events,
+        ignore: [],
+        format: &__MODULE__.format_violations/1,
+        name: __MODULE__
+      ])
+
     events = validate_events!(Keyword.fetch!(opts, :events))
     ignore = validate_ignore!(Keyword.fetch!(opts, :ignore))
+    format = validate_format!(Keyword.fetch!(opts, :format))
     name = Keyword.fetch!(opts, :name)
 
-    GenServer.start_link(__MODULE__, %{events: events, ignore: ignore, name: name}, name: name)
+    GenServer.start_link(
+      __MODULE__,
+      %{events: events, ignore: ignore, format: format, name: name},
+      name: name
+    )
   end
 
   @doc "Returns whether `server` is currently running."
@@ -90,7 +111,7 @@ defmodule Bylaw.Test.SandboxUsage do
   def violations, do: violations([])
 
   @doc "Returns sorted violations recorded by the configured `server`."
-  @spec violations(opts :: list(check_option())) :: list(Violation.t())
+  @spec violations(opts :: list(violations_option())) :: list(Violation.t())
   def violations(opts) when is_list(opts) do
     opts = Keyword.validate!(opts, server: __MODULE__)
     table = table!(Keyword.fetch!(opts, :server))
@@ -106,6 +127,15 @@ defmodule Bylaw.Test.SandboxUsage do
   @doc "Formats `violations` into an actionable ExUnit failure message."
   @spec format_violations(violations :: list(Violation.t())) :: String.t()
   def format_violations(violations) when is_list(violations) do
+    count = Enum.count(violations)
+
+    subject =
+      if count == 1 do
+        "1 test"
+      else
+        "#{count} tests"
+      end
+
     details =
       Enum.map_join(violations, "\n", fn violation ->
         location = format_location(violation.file, violation.line)
@@ -113,12 +143,45 @@ defmodule Bylaw.Test.SandboxUsage do
       end)
 
     """
-    Tests checked out a database sandbox without running any SQL queries:
+    #{subject} checked out a database sandbox without running any SQL queries:
 
     #{details}
 
     Move database-independent tests to `ExUnit.Case` (or disable the sandbox checkout for non-DB connection tests).
     """
+  end
+
+  @doc "Checks the default tracker and returns `:ok` or `{:error, formatted_message}`."
+  @spec check() :: :ok | {:error, String.t()}
+  def check, do: check([])
+
+  @doc "Checks the configured tracker and returns `:ok` or `{:error, formatted_message}`."
+  @spec check(opts :: list(check_option())) :: :ok | {:error, String.t()}
+  def check(opts) when is_list(opts) do
+    opts = Keyword.validate!(opts, [:format, server: __MODULE__])
+    server = Keyword.fetch!(opts, :server)
+    %{format: default_format} = config!(server)
+
+    format =
+      if Keyword.has_key?(opts, :format) do
+        validate_format!(Keyword.fetch!(opts, :format))
+      else
+        default_format
+      end
+
+    found = violations(server: server)
+
+    if Enum.empty?(found) do
+      :ok
+    else
+      message = format.(found)
+
+      unless is_binary(message) do
+        raise ArgumentError, "expected :format to return a binary string"
+      end
+
+      {:error, message}
+    end
   end
 
   @doc "`ExUnit.after_suite/1` callback that fails when any passing watched test ran zero queries."
@@ -128,12 +191,14 @@ defmodule Bylaw.Test.SandboxUsage do
   @doc "`ExUnit.after_suite/1` callback scoped by `opts`."
   @spec check!(suite_result :: map(), opts :: list(check_option())) :: :ok
   def check!(_suite_result, opts) when is_list(opts) do
-    found = violations(opts)
+    case check(opts) do
+      :ok ->
+        :ok
 
-    if Enum.empty?(found) do
-      :ok
-    else
-      ExUnit.Assertions.flunk(format_violations(found))
+      {:error, message} ->
+        IO.puts(:stderr, "\n" <> message)
+        System.at_exit(fn _status -> exit({:shutdown, 1}) end)
+        :ok
     end
   end
 
@@ -193,7 +258,7 @@ defmodule Bylaw.Test.SandboxUsage do
   def handle_query(_event, _measurements, _metadata, _config), do: :ok
 
   @impl GenServer
-  def init(%{events: events, ignore: ignore, name: name}) do
+  def init(%{events: events, ignore: ignore, format: format, name: name}) do
     Process.flag(:trap_exit, true)
 
     table =
@@ -214,10 +279,11 @@ defmodule Bylaw.Test.SandboxUsage do
         %{table: table, ignore: ignore}
       )
 
-    :persistent_term.put(term_key(self()), table)
+    config = %{table: table, format: format}
+    :persistent_term.put(term_key(self()), config)
 
     if is_atom(name) do
-      :persistent_term.put(term_key(name), table)
+      :persistent_term.put(term_key(name), config)
     end
 
     {:ok, %{table: table, handler_id: handler_id, name: name}}
@@ -274,10 +340,20 @@ defmodule Bylaw.Test.SandboxUsage do
     raise ArgumentError, "expected :ignore to be a list of Regex structs or 1-arity functions"
   end
 
+  defp validate_format!(format) when is_function(format, 1), do: format
+
+  defp validate_format!(_format) do
+    raise ArgumentError, "expected :format to be a 1-arity function"
+  end
+
   defp table!(server) do
-    case lookup_table(server) do
-      {:ok, table} ->
-        table
+    config!(server).table
+  end
+
+  defp config!(server) do
+    case lookup_config(server) do
+      {:ok, config} ->
+        config
 
       :error ->
         raise RuntimeError,
@@ -285,10 +361,17 @@ defmodule Bylaw.Test.SandboxUsage do
     end
   end
 
-  defp lookup_table(server) when is_pid(server), do: fetch_term(server)
-  defp lookup_table(server) when is_atom(server), do: fetch_term(server)
-
   defp lookup_table(server) do
+    case lookup_config(server) do
+      {:ok, %{table: table}} -> {:ok, table}
+      :error -> :error
+    end
+  end
+
+  defp lookup_config(server) when is_pid(server), do: fetch_term(server)
+  defp lookup_config(server) when is_atom(server), do: fetch_term(server)
+
+  defp lookup_config(server) do
     case GenServer.whereis(server) do
       pid when is_pid(pid) -> fetch_term(pid)
       nil -> :error
@@ -298,7 +381,7 @@ defmodule Bylaw.Test.SandboxUsage do
   defp fetch_term(key) do
     case :persistent_term.get(term_key(key), nil) do
       nil -> :error
-      table -> {:ok, table}
+      config -> {:ok, config}
     end
   end
 
@@ -360,6 +443,6 @@ defmodule Bylaw.Test.SandboxUsage do
   end
 
   defp format_location(nil, _line), do: "<unknown>"
-  defp format_location(file, nil), do: file
-  defp format_location(file, line), do: "#{file}:#{line}"
+  defp format_location(file, nil), do: Path.relative_to_cwd(file)
+  defp format_location(file, line), do: "#{Path.relative_to_cwd(file)}:#{line}"
 end

@@ -51,6 +51,20 @@ ExUnit.start(formatters: [ExUnit.CLIFormatter, Bylaw.Test.SandboxUsage.Formatter
 ExUnit.after_suite(&Bylaw.Test.SandboxUsage.check!/1)
 ```
 
+Pass `format: fn violations -> ... end` to `start_link/1` (or `check!/2`) to customise
+the failure output with repository-specific guidance or machine-readable output:
+
+```elixir
+{:ok, _} =
+  Bylaw.Test.SandboxUsage.start_link(
+    events: [[:my_app, :repo, :query]],
+    format: fn violations ->
+      Bylaw.Test.SandboxUsage.format_violations(violations) <>
+        "\nMove pure tests to `*_unit_test.exs` or pass `sandbox: false` to `ConnCase`."
+    end
+  )
+```
+
 ```elixir
 # test/support/data_case.ex
 setup tags do
