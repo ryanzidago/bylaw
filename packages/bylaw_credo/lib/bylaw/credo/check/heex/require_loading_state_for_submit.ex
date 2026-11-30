@@ -20,7 +20,15 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
         \"\"\"
 
   Custom loading conventions can be configured with `:loading_attrs` or
-  `:loading_class_patterns`.
+  `:loading_class_patterns`. A form whose submit button comes from a shared
+  component (configured in `:submit_components`) or from a slot
+  (`render_slot/1`) is accepted, because that button is checked where it is
+  written.
+
+  `phx-disable-with` on the form element itself is reported: while an event
+  is pending, the LiveView client replaces that element's text content with
+  the attribute's value, which removes the form's fields and buttons. Put it
+  on the submit button instead.
 
 
   Submission can take long enough for users to click again or wonder whether
@@ -43,7 +51,8 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
           {Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit,
            [
              loading_attrs: ["phx-disable-with", "disabled"],
-             loading_class_patterns: ["is-loading"]
+             loading_class_patterns: ["is-loading"],
+             submit_components: ["form_actions"]
            ]}
         ]
       }
@@ -53,6 +62,7 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
 
   - `:loading_attrs` - Attribute names that satisfy the loading-state requirement (default: phx-disable-with, disabled).
   - `:loading_class_patterns` - Class-name substrings that satisfy the loading-state requirement (default: none).
+  - `:submit_components` - Function component names (local `<.name>`, or the last segment of a remote `<Mod.name>`) that render a submit button with its own loading state (default: none).
 
   ## Usage
 
@@ -82,7 +92,8 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
     tags: [:web],
     param_defaults: [
       loading_attrs: ["phx-disable-with", "disabled"],
-      loading_class_patterns: []
+      loading_class_patterns: [],
+      submit_components: []
     ],
     explanations: [
       check: @moduledoc,
@@ -90,13 +101,16 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
         loading_attrs:
           "Attribute names that satisfy the loading-state requirement (default: phx-disable-with, disabled).",
         loading_class_patterns:
-          "Class-name substrings that satisfy the loading-state requirement (default: none)."
+          "Class-name substrings that satisfy the loading-state requirement (default: none).",
+        submit_components:
+          "Function component names that render a submit button with its own loading state (default: none)."
       ]
     ]
 
   alias Bylaw.Credo.Heex
 
   @message "Submit actions must expose a loading or disabled state."
+  @form_disable_with_message "Put phx-disable-with on the submit button, not the form: while an event is pending, LiveView replaces the form's text content with it, which removes the form's fields and buttons."
   @form_tags [:tag, :local_component]
   @submit_control_tags ["button", "input"]
   @doc false
@@ -106,7 +120,8 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
 
     opts = %{
       loading_attrs: Params.get(params, :loading_attrs, __MODULE__),
-      loading_class_patterns: Params.get(params, :loading_class_patterns, __MODULE__)
+      loading_class_patterns: Params.get(params, :loading_class_patterns, __MODULE__),
+      submit_components: Params.get(params, :submit_components, __MODULE__)
     }
 
     source_file
@@ -118,7 +133,9 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
 
   defp submit_issues(tokens, opts) do
     {issues, forms} =
-      Enum.reduce(tokens, {[], []}, fn token, {issues, forms} ->
+      Enum.reduce(tokens, {[], []}, fn token, acc ->
+        {issues, forms} = form_disable_with_issue(token, acc)
+
         case token do
           %Heex.Tag{closing: :self} = tag ->
             handle_self_closing_tag(tag, issues, forms, opts)
@@ -128,6 +145,9 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
 
           %Heex.CloseTag{name: "form"} ->
             close_form(issues, forms)
+
+          %Heex.Expression{source: source} ->
+            {issues, mark_slot_submit_control(forms, source)}
 
           _token ->
             {issues, forms}
@@ -141,7 +161,7 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
 
   defp handle_self_closing_tag(tag, issues, forms, opts) do
     cond do
-      submit_form?(tag) and not loading_state?(tag, opts) ->
+      submit_form?(tag) and not loading_state?(tag, form_loading_opts(opts)) ->
         {[%{line: tag.line, column: tag.column, trigger: trigger_for(tag)} | issues], forms}
 
       submit_form?(tag) ->
@@ -149,6 +169,9 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
 
       submit_control?(tag) ->
         add_submit_control_issue(tag, issues, forms, opts)
+
+      submit_component?(tag, opts) ->
+        {issues, mark_current_form_submit_control(forms, true)}
 
       true ->
         {issues, forms}
@@ -162,7 +185,7 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
           line: tag.line,
           column: tag.column,
           trigger: trigger_for(tag),
-          has_loading?: loading_state?(tag, opts),
+          has_loading?: loading_state?(tag, form_loading_opts(opts)),
           has_submit_control?: false
         }
 
@@ -171,8 +194,53 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
       submit_control?(tag) ->
         add_submit_control_issue(tag, issues, forms, opts)
 
+      submit_component?(tag, opts) ->
+        {issues, mark_current_form_submit_control(forms, true)}
+
       true ->
         {issues, forms}
+    end
+  end
+
+  defp form_disable_with_issue(%Heex.Tag{name: "form", type: type} = tag, {issues, forms})
+       when type in @form_tags do
+    case Enum.find(tag.attrs, &(&1.name == "phx-disable-with")) do
+      nil ->
+        {issues, forms}
+
+      attr ->
+        issue = %{
+          line: attr.line || tag.line,
+          column: attr.column || tag.column,
+          trigger: "phx-disable-with",
+          message: @form_disable_with_message
+        }
+
+        {[issue | issues], forms}
+    end
+  end
+
+  defp form_disable_with_issue(_token, acc), do: acc
+
+  defp submit_component?(%Heex.Tag{type: :local_component, name: name}, opts),
+    do: name in opts.submit_components
+
+  defp submit_component?(%Heex.Tag{type: :remote_component, name: name}, opts) do
+    function_name =
+      name
+      |> String.split(".")
+      |> List.last()
+
+    function_name in opts.submit_components
+  end
+
+  defp submit_component?(_tag, _opts), do: false
+
+  defp mark_slot_submit_control(forms, source) do
+    if String.contains?(source, "render_slot(") do
+      mark_current_form_submit_control(forms, true)
+    else
+      forms
     end
   end
 
@@ -225,6 +293,9 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
 
   defp submit_control?(_tag), do: false
 
+  defp form_loading_opts(opts),
+    do: %{opts | loading_attrs: List.delete(opts.loading_attrs, "phx-disable-with")}
+
   defp loading_state?(%Heex.Tag{} = tag, opts) do
     loading_attr?(tag, opts.loading_attrs) or loading_class?(tag, opts.loading_class_patterns)
   end
@@ -262,10 +333,10 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmit do
   defp trigger_for(%Heex.Tag{type: :local_component, name: name}), do: "<.#{name}"
   defp trigger_for(%Heex.Tag{name: name}), do: "<#{name}"
 
-  defp issue_for(issue_meta, %{line: line, column: column, trigger: trigger}) do
+  defp issue_for(issue_meta, %{line: line, column: column, trigger: trigger} = issue) do
     format_issue(
       issue_meta,
-      message: @message,
+      message: Map.get(issue, :message, @message),
       trigger: trigger,
       line_no: line,
       column: column

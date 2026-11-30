@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `HEEx.RequireLoadingStateForSubmit` accepts `:submit_components` (function
+  components that render a loading submit button) and a submit button passed
+  through `render_slot/1`. It now reports `phx-disable-with` on a form
+  element, which LiveView empties while an event is pending, and no longer
+  counts it as the form's loading state.
+
 - `Ecto.RequireSessionSettingBeforeDataChanges` accepts `:equivalent_calls`
   (`{Module, :function}` calls that count as the setting) and
   `{"schema.table", version}` table entries that only apply from that
