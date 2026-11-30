@@ -132,7 +132,34 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmitTest do
     |> assert_issue(%{line_no: 4, trigger: "<form"})
   end
 
-  test "does not report phx-submit form with phx-disable-with" do
+  test "reports phx-disable-with on a form, which LiveView would empty while an event is pending" do
+    """
+    defmodule Example do
+      def render(assigns) do
+        ~H\"\"\"
+        <.form for={@form} phx-submit="save" phx-disable-with="Saving...">
+          <button type="submit" phx-disable-with="Saving...">Save</button>
+        </.form>
+        <form phx-change="validate" phx-disable-with="Saving...">
+          <input name="name" />
+        </form>
+        \"\"\"
+      end
+    end
+    """
+    |> to_source_file("lib/example.ex")
+    |> run_check(RequireLoadingStateForSubmit)
+    |> assert_issues(fn issues ->
+      assert [%{line_no: 4}, %{line_no: 7}] = Enum.sort_by(issues, & &1.line_no)
+
+      for issue <- issues do
+        assert issue.trigger == "phx-disable-with"
+        assert issue.message =~ "on the submit button, not the form"
+      end
+    end)
+  end
+
+  test "phx-disable-with on a form does not stand in for a loading submit control" do
     """
     defmodule Example do
       def render(assigns) do
@@ -140,6 +167,72 @@ defmodule Bylaw.Credo.Check.HEEx.RequireLoadingStateForSubmitTest do
         <.form for={@form} phx-submit="save" phx-disable-with="Saving...">
           <input name="name" />
         </.form>
+        \"\"\"
+      end
+    end
+    """
+    |> to_source_file("lib/example.ex")
+    |> run_check(RequireLoadingStateForSubmit)
+    |> assert_issues(fn issues ->
+      triggers = Enum.map(issues, & &1.trigger)
+      assert Enum.sort(triggers) == ["<.form", "phx-disable-with"]
+    end)
+  end
+
+  test "does not report a form whose submit button comes from a configured component" do
+    """
+    defmodule Example do
+      def render(assigns) do
+        ~H\"\"\"
+        <.form for={@form} phx-submit="save">
+          <input name="name" />
+          <.form_actions cancel_to={~p"/"} submit="Save" />
+        </.form>
+        <.form for={@form} phx-submit="save">
+          <Components.form_actions submit="Save" />
+        </.form>
+        <.form for={@form} phx-submit="save">
+          <.form_actions>
+            <button type="submit" phx-disable-with="Saving...">Save</button>
+          </.form_actions>
+        </.form>
+        \"\"\"
+      end
+    end
+    """
+    |> to_source_file("lib/example.ex")
+    |> run_check(RequireLoadingStateForSubmit, submit_components: ["form_actions"])
+    |> refute_issues()
+  end
+
+  test "reports a form whose component is not configured as a submit component" do
+    """
+    defmodule Example do
+      def render(assigns) do
+        ~H\"\"\"
+        <.form for={@form} phx-submit="save">
+          <.form_actions submit="Save" />
+        </.form>
+        \"\"\"
+      end
+    end
+    """
+    |> to_source_file("lib/example.ex")
+    |> run_check(RequireLoadingStateForSubmit)
+    |> assert_issue(%{line_no: 4, trigger: "<.form"})
+  end
+
+  test "does not report a form whose submit button comes through a slot" do
+    """
+    defmodule Example do
+      def render(assigns) do
+        ~H\"\"\"
+        <.form for={@form} phx-submit={@submit}>
+          {render_slot(@inner_block)}
+        </.form>
+        <form phx-submit="save">
+          <%= render_slot(@actions) %>
+        </form>
         \"\"\"
       end
     end
