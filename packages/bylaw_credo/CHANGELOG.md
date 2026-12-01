@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add `Bylaw.Credo.Check.Testing.NoStreamDataFilter`. It reports
+  `StreamData.filter`, `StreamData.bind_filter`, their imported forms and
+  filter clauses in `check all` and `gen all`, which raise
+  `StreamData.FilterTooNarrowError` at random. Build valid values instead.
+
 - `HEEx.RequireLoadingStateForSubmit` accepts `:submit_components` (function
   components that render a loading submit button) and a submit button passed
   through `render_slot/1`. It now reports `phx-disable-with` on a form
