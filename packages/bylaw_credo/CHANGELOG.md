@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add `Bylaw.Credo.Check.PhoenixLiveView.DeleteOffersWayBack`. It reports a
+  LiveView `handle_event/3` clause whose event matches the configured
+  `:events` patterns and neither puts the Undo flash nor belongs to a view
+  that renders the `:confirm_component`.
+
 - Add `Bylaw.Credo.Check.Testing.NoStreamDataFilter`. It reports
   `StreamData.filter`, `StreamData.bind_filter`, their imported forms and
   filter clauses in `check all` and `gen all`, which raise

@@ -246,6 +246,7 @@ end
           {Bylaw.Credo.Check.Elixir.FullySpecifiedStructTypes, []},
           {Bylaw.Credo.Check.Ecto.NoAndInWhere, false},
           {Bylaw.Credo.Check.Elixir.NoEndOfDayTime, [excluded_paths: ["test/", "_test.exs"]]},
+          {Bylaw.Credo.Check.PhoenixLiveView.DeleteOffersWayBack, []},
           {Bylaw.Credo.Check.PhoenixLiveView.NoInlineAssignInReturnTuple, []},
           {Bylaw.Credo.Check.PhoenixLiveView.RequireExplicitConnectionStateHandlingInMount, []},
           {Bylaw.Credo.Check.PhoenixLiveView.RequireFunctionComponentAttrs, []},
