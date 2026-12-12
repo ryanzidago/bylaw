@@ -257,6 +257,7 @@ end
           {Bylaw.Credo.Check.Ecto.NoRepoPreloadAfterQuery, []},
           {Bylaw.Credo.Check.Ecto.ComposablePreloadQueries, []},
           {Bylaw.Credo.Check.Ecto.NoRepoTransaction, []},
+          {Bylaw.Credo.Check.Ecto.RepoWritesUseChangesets, []},
           {Bylaw.Credo.Check.Testing.NoGlobalStateInTests, []},
           {Bylaw.Credo.Check.Testing.NoSetupInTests, [excluded_paths: ["test/support/"]]},
           {Bylaw.Credo.Check.Elixir.NoTryRescue, []},

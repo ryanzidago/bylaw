@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add `Bylaw.Credo.Check.Ecto.RepoWritesUseChangesets`. It reports a bare
+  struct literal or an `Ecto.Changeset.change/1,2` result passed or piped to
+  `Repo.insert`, `Repo.update` or `Repo.insert_or_update`, which skips the
+  schema's constraint declarations and turns a constraint violation into
+  `Ecto.ConstraintError`.
+
 - Add `Bylaw.Credo.Check.PhoenixLiveView.DeleteOffersWayBack`. It reports a
   LiveView `handle_event/3` clause whose event matches the configured
   `:events` patterns and neither puts the Undo flash nor belongs to a view
