@@ -40,6 +40,13 @@ defmodule Bylaw.Credo.Check.Ecto.RepoWritesUseChangesets do
   - `:allowed_schemas` - Struct modules whose bare literals may be inserted,
     for tables without unique, foreign-key or check constraints. Defaults to
     `[]`.
+  - `:allowed_change_call_sites` - `{module, function}` pairs naming the
+    functions (`def` or `defp`, any arity) whose `change/1,2` writes are not
+    reported, for schemas that have no changeset function. The check cannot
+    tell the schema of a variable such as `settings` in
+    `Repo.update(change(settings, attrs))`, so the exemption names the
+    enclosing function instead. Bare struct literals in these functions are
+    still reported. Defaults to `[]`.
   - `:included_paths` - Path substrings or regexes of the files to check.
     Defaults to `["lib/"]`, so tests and seeds may insert bare structs.
   - `:excluded_paths` - Path substrings or regexes of files to skip, even
@@ -56,7 +63,8 @@ defmodule Bylaw.Credo.Check.Ecto.RepoWritesUseChangesets do
         name: "default",
         checks: [
           {Bylaw.Credo.Check.Ecto.RepoWritesUseChangesets,
-           [repo_modules: [MyApp.Repo], allowed_schemas: [MyApp.AuditEvent]]}
+           [repo_modules: [MyApp.Repo], allowed_schemas: [MyApp.AuditEvent],
+            allowed_change_call_sites: [{MyApp.Settings, :update_theme}]]}
         ]
       }
     ]
@@ -71,6 +79,7 @@ defmodule Bylaw.Credo.Check.Ecto.RepoWritesUseChangesets do
     param_defaults: [
       repo_modules: [],
       allowed_schemas: [],
+      allowed_change_call_sites: [],
       included_paths: ["lib/"],
       excluded_paths: []
     ],
@@ -80,6 +89,8 @@ defmodule Bylaw.Credo.Check.Ecto.RepoWritesUseChangesets do
         repo_modules:
           "Repo modules to report. When empty, any module whose last segment is Repo is treated as a repo.",
         allowed_schemas: "Struct modules whose bare literals may be inserted.",
+        allowed_change_call_sites:
+          "{module, function} pairs whose change/1,2 writes are not reported.",
         included_paths: "Path substrings or regexes of the files to check.",
         excluded_paths: "Path substrings or regexes of files to skip."
       ]
@@ -111,16 +122,56 @@ defmodule Bylaw.Credo.Check.Ecto.RepoWritesUseChangesets do
       aliases: RemoteCalls.aliases(ast),
       imports_changeset?: imports_changeset?(ast),
       repos: module_names(Params.get(params, :repo_modules, __MODULE__)),
-      allowed: module_names(Params.get(params, :allowed_schemas, __MODULE__))
+      allowed: module_names(Params.get(params, :allowed_schemas, __MODULE__)),
+      allowed_change_call_sites:
+        params
+        |> Params.get(:allowed_change_call_sites, __MODULE__)
+        |> Enum.map(fn {module, function} -> {RemoteCalls.module_name(module), function} end)
     }
 
     ast
-    |> Macro.prewalk([], fn node, acc -> {node, findings(node, context) ++ acc} end)
+    |> Macro.traverse({[], [], []}, &enter(&1, &2, context), &leave/2)
     |> elem(1)
+    |> elem(2)
     |> Enum.uniq()
     |> Enum.sort()
     |> Enum.map(fn {line, trigger, kind} -> issue_for(issue_meta, line, trigger, kind) end)
   end
+
+  defp enter({:defmodule, _meta, [{:__aliases__, _alias_meta, parts} | _rest]} = node, acc, _ctx) do
+    {modules, functions, found} = acc
+    name = Enum.map_join(parts, ".", &to_string/1)
+    {node, {[nested_module_name(List.first(modules), name) | modules], functions, found}}
+  end
+
+  defp enter({kind, _meta, [head | _rest]} = node, {modules, functions, found}, _context)
+       when kind in [:def, :defp] do
+    {node, {modules, [function_name(head) | functions], found}}
+  end
+
+  defp enter(node, {modules, functions, found}, context) do
+    site = {List.first(modules), List.first(functions)}
+    {node, {modules, functions, findings(node, context, site) ++ found}}
+  end
+
+  defp leave(
+         {:defmodule, _meta, [{:__aliases__, _alias_meta, _parts} | _rest]} = node,
+         {[_module | modules], functions, found}
+       ),
+       do: {node, {modules, functions, found}}
+
+  defp leave({kind, _meta, [_head | _rest]} = node, {modules, [_function | functions], found})
+       when kind in [:def, :defp],
+       do: {node, {modules, functions, found}}
+
+  defp leave(node, acc), do: {node, acc}
+
+  defp nested_module_name(nil, name), do: name
+  defp nested_module_name(parent, name), do: parent <> "." <> name
+
+  defp function_name({:when, _meta, [head | _guards]}), do: function_name(head)
+  defp function_name({name, _meta, _args}) when is_atom(name), do: name
+  defp function_name(_head), do: nil
 
   defp imports_changeset?(ast) do
     ast
@@ -138,22 +189,23 @@ defmodule Bylaw.Credo.Check.Ecto.RepoWritesUseChangesets do
 
   defp findings(
          {:|>, _meta, [value, {{:., _dot, [_module, _function]}, _call, _args} = call]},
-         context
+         context,
+         site
        ) do
     case write_call(call, context) do
-      {line, trigger} -> finding(value, line, trigger, context)
+      {line, trigger} -> finding(value, line, trigger, context, site)
       nil -> []
     end
   end
 
-  defp findings({{:., _dot, [_module, _function]}, _call, [value | _rest]} = call, context) do
+  defp findings({{:., _dot, [_module, _function]}, _call, [value | _rest]} = call, context, site) do
     case write_call(call, context) do
-      {line, trigger} -> finding(value, line, trigger, context)
+      {line, trigger} -> finding(value, line, trigger, context, site)
       nil -> []
     end
   end
 
-  defp findings(_node, _context), do: []
+  defp findings(_node, _context, _site), do: []
 
   defp write_call({{:., meta, [module_ast, function]}, _call_meta, _args}, context)
        when function in @write_functions do
@@ -170,10 +222,20 @@ defmodule Bylaw.Credo.Check.Ecto.RepoWritesUseChangesets do
   defp repo?(module, %{repos: []}), do: module == "Repo" or String.ends_with?(module, ".Repo")
   defp repo?(module, %{repos: repos}), do: module in repos
 
-  defp finding(value, line, trigger, context) do
+  defp finding(value, line, trigger, context, site) do
     case kind(value, context) do
-      nil -> []
-      kind -> [{line, trigger, kind}]
+      nil ->
+        []
+
+      :change ->
+        if site in context.allowed_change_call_sites do
+          []
+        else
+          [{line, trigger, :change}]
+        end
+
+      kind ->
+        [{line, trigger, kind}]
     end
   end
 

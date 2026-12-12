@@ -6,7 +6,9 @@
   struct literal or an `Ecto.Changeset.change/1,2` result passed or piped to
   `Repo.insert`, `Repo.update` or `Repo.insert_or_update`, which skips the
   schema's constraint declarations and turns a constraint violation into
-  `Ecto.ConstraintError`.
+  `Ecto.ConstraintError`. Its `:allowed_change_call_sites` option takes
+  `{module, function}` pairs whose `change/1,2` writes are not reported, for
+  schemas without a changeset function.
 
 - Add `Bylaw.Credo.Check.PhoenixLiveView.DeleteOffersWayBack`. It reports a
   LiveView `handle_event/3` clause whose event matches the configured
