@@ -371,6 +371,12 @@ defmodule Bylaw.Credo.Heex do
 
   defp tokenizer_finalize(tokens, file, cont, source) do
     tokenizer = tokenizer_module()
-    tokenizer.finalize(tokens, file, cont, source)
+
+    # Phoenix LiveView 1.2.17 added the function that trims leading whitespace.
+    if function_exported?(tokenizer, :finalize, 5) do
+      tokenizer.finalize(tokens, file, cont, source, &String.trim_leading/1)
+    else
+      tokenizer.finalize(tokens, file, cont, source)
+    end
   end
 end

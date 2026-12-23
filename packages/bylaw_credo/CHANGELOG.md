@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix HEEx checks reporting nothing with Phoenix LiveView 1.2.17 and later.
+  LiveView added an argument to an internal tokenizer function, and the
+  resulting error was rescued, so every template looked empty.
+
 - Add `Bylaw.Credo.Check.Ecto.RepoWritesUseChangesets`. It reports a bare
   struct literal or an `Ecto.Changeset.change/1,2` result passed or piped to
   `Repo.insert`, `Repo.update` or `Repo.insert_or_update`, which skips the
